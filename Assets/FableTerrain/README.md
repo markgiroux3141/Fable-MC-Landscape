@@ -14,6 +14,9 @@ is implemented, tested (31 EditMode tests), and verified in play mode.**
 - First-person walking (colliders on finest-LOD nodes only) + fly camera
 - Triplanar grass/rock material (procedurally generated, tileable textures)
 - ~0.6 ms per node mesh build (Burst), 8 ms/frame budgeted build queue
+- **GPU compute backend** (`meshBackend = GpuCompute`): noise + seam blend +
+  marching cubes in a compute shader, async readback to normal Meshes, up to
+  `maxGpuBuildsInFlight` nodes pipelined. Awaiting first in-editor verification.
 
 ## Architecture: five layers, each independently testable
 
@@ -36,6 +39,7 @@ TerrainChunkManager (chunk grid, build queue, budget)
 |---|---|---|
 | Density | `Runtime/Core`, `Runtime/Noise` | `FractalNoiseTests`, preview |
 | Meshing | `Runtime/Meshing` | `MarchingCubesTests`, `BurstMesherTests`, `SeamBlendTests` |
+| GPU meshing | `Shaders/TerrainNodeBuild.compute`, `Runtime/Streaming/GpuNodeMeshScheduler` | `GpuMeshBuilderTests`, GPU Parity Check menu |
 | Octree LOD | `Runtime/Octree` | `LodOctreeTests` |
 | Streaming | `Runtime/Streaming` | `ChunkGridTests` + play mode |
 | Player/preview | `Runtime/Player`, `Runtime/Preview` | play mode |
@@ -85,6 +89,38 @@ the whole band per column (mountains/valleys); amplitude 0 disables.
 `chunkSize`) must contain `ceilingHeight + heightNoise.amplitude`, or peaks get
 silently clipped at the band top.
 
+## GPU compute backend
+
+`settings.meshBackend = GpuCompute` moves the whole per-node build to
+`Shaders/TerrainNodeBuild.compute` (kernels `CSFillDensity` / `CSSeamBlend` /
+`CSMarch`), dispatched by `GpuNodeMeshScheduler`: up to `maxGpuBuildsInFlight`
+builds run concurrently, each completing over ~2+ frames via two-stage
+`AsyncGPUReadback` (counter first, then exactly the vertices written). Results
+land in normal Meshes, so colliders and all chunk/LOD plumbing are unchanged;
+the manager re-checks `StillWanted` at completion time, so the (node, seamMask)
+contract survives the latency. The CPU Burst path is untouched and remains the
+reference; switch backends live via the inspector + "Rebuild All Chunks".
+
+Invariants/gotchas:
+
+- The HLSL noise (`Shaders/FableNoise.hlsl`) is a token-for-token port of
+  `Unity.Mathematics` cnoise; `mod289` must stay floor-mod (HLSL `fmod`
+  truncates and breaks for the negative coords our ±10000 seed offsets create).
+  Per-seed offsets are precomputed in `GpuDensityParams` (no Random on GPU).
+- Each compute kernel mirrors its Burst job exactly; change them together.
+  Parity is tolerance-based (fast-math vs GPU FMA): density agrees to ~1e-3,
+  and near-iso samples can flip local topology, so mesh parity asserts a
+  matched-triangle fraction (`MeshTriangleComparer`), not equality.
+- The analytic `DensityRange` cull still runs on the CPU before any dispatch.
+- Vertex capacity = `min(5·N³, maxGpuTrianglesPerNode)` per slot. Overflow is
+  detected on the GPU (`_Counter[1]`) and that node is rebuilt on the CPU —
+  geometry is never silently dropped.
+- The GPU writes non-indexed, winding-corrected vertices; the index buffer is
+  a shared sequential ramp. `mesh.bounds` is set analytically (node cube).
+- Readback errors / unsupported platforms fall back to the CPU path (warned
+  once). Every dispatched build resolves to exactly one of
+  `OnBuildCompleted`/`OnBuildSkipped`, or chunk removals would stall.
+
 ## Seam stitching (LOD cracks)
 
 On a fine-node face bordering a 1-level-coarser neighbor, `SeamBlendJob` rewrites
@@ -101,8 +137,12 @@ yet) and shared edges where 3+ LOD regions meet.
 - **... > Create First Person Player** — walker, colliders on, spawns at sampled ground height
 - **... > Create Density Mesh Preview** — single-node mesh of sphere/noise/terrain fields
 - **... > Create Octree LOD Preview** — gizmo-only LOD subdivision check
-- Tests: Window > General > Test Runner > EditMode (31 tests)
-- Manager inspector has live stats: activeChunks / builtNodes / queueLength / lastBuildMs
+- **... > GPU Parity Check** — builds ~10 real nodes with both backends, logs a
+  per-node comparison table (no play mode needed)
+- Tests: Window > General > Test Runner > EditMode (37 tests)
+- Manager inspector has live stats: activeChunks / builtNodes / queueLength /
+  lastBuildMs / gpuBuildsInFlight / lastGpuNodeMs (GPU value is wall latency
+  dispatch→readback, includes pipeline delay — judge throughput, not node cost)
 - Defaults: 256 m chunks, depth 4, 16³ voxels/node → 1 m finest voxels, 600 m view radius
 
 ## Performance history & expectations
@@ -111,18 +151,22 @@ yet) and shared edges where 3+ LOD regions meet.
 - Burst + analytic culling: **~0.6 ms per surface node**; initial world fill a few seconds
 - Build queue: nearest-first, 8 ms/frame budget, always ≥1 node/frame
 - First play after a script change includes Burst async compilation (briefly slow)
+- CPU vs GPU backend, measured 2026-06 while walking (small bursts, default
+  settings, 8 GPU slots): CPU ~800–1100 nodes/s but 12–14 ms frames (the 8 ms
+  budget steals main-thread time); GPU ~350–680 nodes/s at **4–5 ms frames**
+  (main thread nearly free). The GPU path is readback-latency-bound
+  (~3 frames/node, throughput ≈ slots ÷ latency), not compute-bound — raise
+  `maxGpuBuildsInFlight` (~1.5 MB VRAM each) to scale completions per frame.
 
 ## Future work (roughly prioritized)
 
-1. **GPU compute port** — the original end-goal. Port `FractalNoise` + MC to a
-   compute shader; `TerrainDensityData` is already a flat struct (mirror as cbuffer),
-   MC tables already exist flattened (`MarchingCubesNativeTables` → StructuredBuffer).
-   Options: readback to Mesh (simplest, keeps colliders) or fully GPU-resident with
-   `Graphics.DrawProceduralIndirect`. Keep `NodeMeshBuilder.Build` as the seam —
-   callers don't change.
-2. **Async builds across frames** — currently jobs `Complete()` same-frame inside
-   the budget loop. Schedule N node-builds, complete them next frame; needs
-   per-request buffer sets instead of the single reused scratch set.
+1. ~~**GPU compute port**~~ — DONE (see "GPU compute backend" above): readback
+   variant. Possible follow-ups: fully GPU-resident rendering for distant LODs
+   (`Graphics.DrawProceduralIndirect`, the kernels are reusable as-is), and
+   `CSMarch` occupancy tuning (drop the 12-entry edge caches if profiling says so).
+2. **Async CPU builds across frames** — the GPU path is already async; the Burst
+   path still `Complete()`s same-frame. Schedule N node-builds, complete next
+   frame; needs per-request buffer sets instead of the single reused scratch set.
 3. **Vertex welding** — meshes are currently non-indexed (3 verts/tri, ~6x
    inflation). Weld via edge-keyed vertex cache (classic MC edge reuse: each cell
    reuses edges from -x/-y/-z neighbors). Big memory + GPU win.

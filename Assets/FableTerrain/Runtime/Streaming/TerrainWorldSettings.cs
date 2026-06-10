@@ -9,6 +9,14 @@ namespace FableTerrain
         FinestLodOnly,
     }
 
+    public enum MeshBuildBackend
+    {
+        /// <summary>Synchronous Burst jobs on the CPU (the reference path).</summary>
+        CpuBurst,
+        /// <summary>Compute shader + async GPU readback, many node builds in flight.</summary>
+        GpuCompute,
+    }
+
     /// <summary>
     /// All knobs for the streamed terrain world.
     /// Effective finest voxel size = chunkSize / 2^maxDepth / voxelsPerNode.
@@ -40,6 +48,15 @@ namespace FableTerrain
         public float lodMoveThreshold = 4f;
 
         [Header("Generation")]
+        [Tooltip("Where node meshes are generated. GpuCompute falls back to CpuBurst when unsupported.")]
+        public MeshBuildBackend meshBackend = MeshBuildBackend.CpuBurst;
+        [Tooltip("Compute shader implementing the GPU mesher (TerrainNodeBuild.compute). Auto-assigned by Create Terrain World.")]
+        public ComputeShader nodeBuildShader;
+        [Range(1, 32)]
+        [Tooltip("GPU node builds dispatched concurrently; each holds one pooled buffer set.")]
+        public int maxGpuBuildsInFlight = 8;
+        [Tooltip("Vertex buffer capacity per GPU build. Overflowing nodes are rebuilt on the CPU (correct, just slower).")]
+        public int maxGpuTrianglesPerNode = 65536;
         [Tooltip("Main-thread milliseconds per frame spent building node meshes.")]
         public float buildBudgetMs = 8f;
         [Tooltip("Close cracks between LOD levels by blending boundary-face densities toward the coarser neighbor's grid.")]

@@ -44,6 +44,20 @@ namespace FableTerrain
             if (_indices.IsCreated) _indices.Dispose();
         }
 
+        /// <summary>
+        /// Analytic cull shared by the CPU and GPU backends: true when the node's
+        /// vertical slab provably cannot contain the iso surface. Pads by one voxel
+        /// because the grid samples slightly beyond the node bounds for gradients.
+        /// </summary>
+        public static bool IsProvablyEmpty(in TerrainDensityData field, OctreeNode node, int voxelsPerNode, float iso)
+        {
+            float voxelSize = node.Size / voxelsPerNode;
+            float half = node.Size * 0.5f;
+            field.DensityRange(node.Center.y - half - voxelSize, node.Center.y + half + voxelSize,
+                out float minDensity, out float maxDensity);
+            return maxDensity < iso || minDensity > iso;
+        }
+
         /// <param name="seamMask">Faces bordering a coarser neighbor (see <see cref="SeamBlendJob"/>).</param>
         /// <returns>A mesh centered on the node, or null when the node is entirely air or solid.</returns>
         public Mesh Build(in TerrainDensityData field, OctreeNode node, int voxelsPerNode, float iso, int seamMask = 0)
@@ -53,11 +67,7 @@ namespace FableTerrain
             float voxelSize = node.Size / voxelsPerNode;
             float half = node.Size * 0.5f;
 
-            // Analytic cull: pad by one voxel because the grid samples slightly
-            // beyond the node bounds for gradients.
-            field.DensityRange(node.Center.y - half - voxelSize, node.Center.y + half + voxelSize,
-                out float minDensity, out float maxDensity);
-            if (maxDensity < iso || minDensity > iso)
+            if (IsProvablyEmpty(field, node, voxelsPerNode, iso))
             {
                 CulledCount++;
                 sw.Stop();

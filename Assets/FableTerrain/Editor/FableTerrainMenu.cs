@@ -22,6 +22,10 @@ namespace FableTerrain.EditorTools
             var manager = go.AddComponent<TerrainChunkManager>();
             Undo.RegisterCreatedObjectUndo(go, "Create Terrain World");
 
+            // Wire up the GPU mesher so switching meshBackend just works.
+            manager.settings.nodeBuildShader = AssetDatabase.LoadAssetAtPath<ComputeShader>(
+                "Assets/FableTerrain/Shaders/TerrainNodeBuild.compute");
+
             // Reuse the scene camera as the viewer and make it flyable.
             var cam = Camera.main;
             if (cam != null)

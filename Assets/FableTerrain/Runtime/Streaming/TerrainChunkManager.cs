@@ -22,6 +22,9 @@ namespace FableTerrain
         public int builtNodes;
         public int queueLength;
         public float lastBuildMs;
+        public int gpuBuildsInFlight;
+        [Tooltip("Dispatch-to-readback wall latency of the last GPU node build (includes pipeline latency).")]
+        public float lastGpuNodeMs;
 
         readonly Dictionary<int3, TerrainChunk> _chunks = new Dictionary<int3, TerrainChunk>();
         readonly List<BuildRequest> _buildQueue = new List<BuildRequest>(1024);
@@ -29,12 +32,18 @@ namespace FableTerrain
 
         NodeMeshBuilder _builder;
         TerrainDensityData _fieldData;
+        GpuDensityParams _gpuParams;
+        GpuNodeMeshScheduler _gpuScheduler;
+        GpuNodeMeshScheduler.BuildCompleted _gpuCompletedCallback;
+        bool _gpuUnsupportedWarned;
         Vector3 _lastUpdatePos;
         bool _initialized;
 
         void OnEnable()
         {
             _fieldData = TerrainDensityData.From(settings.density);
+            _gpuParams = GpuDensityParams.From(_fieldData);
+            _gpuCompletedCallback = OnGpuBuildCompleted;
             _builder = new NodeMeshBuilder();
             _initialized = false;
         }
@@ -47,6 +56,8 @@ namespace FableTerrain
             _buildQueue.Clear();
             _builder?.Dispose();
             _builder = null;
+            _gpuScheduler?.Dispose();
+            _gpuScheduler = null;
         }
 
         void Update()
@@ -114,6 +125,7 @@ namespace FableTerrain
         {
             // Seam stitching needs even resolution (odd/even sample alignment).
             settings.voxelsPerNode = Mathf.Max(8, settings.voxelsPerNode & ~1);
+            settings.maxGpuTrianglesPerNode = Mathf.Max(1024, settings.maxGpuTrianglesPerNode);
         }
 
         /// <summary>Tear down and regenerate everything — handy after editing settings in play mode.</summary>
@@ -125,11 +137,43 @@ namespace FableTerrain
             _chunks.Clear();
             _buildQueue.Clear();
             _fieldData = TerrainDensityData.From(settings.density);
+            _gpuParams = GpuDensityParams.From(_fieldData);
+            // Recreate the scheduler so GPU settings edits (slots, capacity,
+            // voxelsPerNode) take effect. Safe: all chunks were just destroyed,
+            // so no in-flight completion is wanted by anyone.
+            _gpuScheduler?.Dispose();
+            _gpuScheduler = null;
             _initialized = false;
+        }
+
+        bool UseGpuBackend
+        {
+            get
+            {
+                if (settings.meshBackend != MeshBuildBackend.GpuCompute)
+                    return false;
+                if (settings.nodeBuildShader == null || !GpuNodeMeshScheduler.IsSupported)
+                {
+                    if (!_gpuUnsupportedWarned)
+                    {
+                        _gpuUnsupportedWarned = true;
+                        UnityEngine.Debug.LogWarning(settings.nodeBuildShader == null
+                            ? "Terrain GPU backend selected but no node build compute shader is assigned; using CPU."
+                            : "Terrain GPU backend selected but compute/async readback is unsupported here; using CPU.", this);
+                    }
+                    return false;
+                }
+                return true;
+            }
         }
 
         void ProcessBuildQueue(Vector3 viewerPos)
         {
+            // Poll even when the backend was switched away so in-flight GPU
+            // builds still resolve their (node, seamMask) in-flight entries.
+            _gpuScheduler?.Poll(_gpuCompletedCallback);
+            gpuBuildsInFlight = _gpuScheduler?.InFlightCount ?? 0;
+
             if (_buildQueue.Count == 0)
                 return;
 
@@ -141,6 +185,14 @@ namespace FableTerrain
                 return db.CompareTo(da);
             });
 
+            if (UseGpuBackend)
+                DispatchGpuBuilds();
+            else
+                DrainCpuBuilds();
+        }
+
+        void DrainCpuBuilds()
+        {
             var sw = Stopwatch.StartNew();
             bool builtAny = false;
 
@@ -166,9 +218,72 @@ namespace FableTerrain
             }
         }
 
+        void DispatchGpuBuilds()
+        {
+            if (_gpuScheduler == null || _gpuScheduler.VoxelsPerNode != settings.voxelsPerNode)
+            {
+                _gpuScheduler?.Dispose();
+                _gpuScheduler = new GpuNodeMeshScheduler(settings.nodeBuildShader,
+                    settings.maxGpuBuildsInFlight, settings.maxGpuTrianglesPerNode, settings.voxelsPerNode);
+            }
+
+            // Dispatches are cheap; the real per-frame cost is finalizing
+            // readbacks in Poll, which the slot count bounds.
+            while (_buildQueue.Count > 0 && _gpuScheduler.HasFreeSlot)
+            {
+                var request = _buildQueue[_buildQueue.Count - 1];
+                _buildQueue.RemoveAt(_buildQueue.Count - 1);
+
+                if (!request.Chunk.StillWanted(request.Node, request.SeamMask))
+                {
+                    request.Chunk.OnBuildSkipped(request.Node, request.SeamMask);
+                    continue;
+                }
+
+                var result = _gpuScheduler.TryBegin(request, _gpuParams, _fieldData, settings.isoLevel);
+                if (result == GpuNodeMeshScheduler.BeginResult.CulledEmpty)
+                {
+                    request.Chunk.OnBuildCompleted(request.Node, request.SeamMask, null);
+                }
+                else if (result == GpuNodeMeshScheduler.BeginResult.NoFreeSlot)
+                {
+                    // Shouldn't happen (loop is guarded by HasFreeSlot), but a
+                    // dropped request would leak the chunk's in-flight entry.
+                    _buildQueue.Add(request);
+                    break;
+                }
+                // Started: the slot owns the request until Poll completes it.
+            }
+        }
+
+        void OnGpuBuildCompleted(in BuildRequest request, Mesh mesh, bool needsCpuFallback, float latencyMs)
+        {
+            // Desired state may have changed between dispatch and readback.
+            if (!request.Chunk.StillWanted(request.Node, request.SeamMask))
+            {
+                if (mesh != null)
+                    Destroy(mesh);
+                request.Chunk.OnBuildSkipped(request.Node, request.SeamMask);
+                return;
+            }
+
+            if (needsCpuFallback)
+                mesh = _builder.Build(_fieldData, request.Node, settings.voxelsPerNode, settings.isoLevel, request.SeamMask);
+
+            var go = CreateNodeObject(request, mesh);
+            request.Chunk.OnBuildCompleted(request.Node, request.SeamMask, go);
+            lastGpuNodeMs = latencyMs;
+        }
+
         GameObject BuildNodeObject(BuildRequest request)
         {
             Mesh mesh = _builder.Build(_fieldData, request.Node, settings.voxelsPerNode, settings.isoLevel, request.SeamMask);
+            return CreateNodeObject(request, mesh);
+        }
+
+        /// <summary>Wraps a finished node mesh (from either backend) in a renderable GameObject.</summary>
+        GameObject CreateNodeObject(BuildRequest request, Mesh mesh)
+        {
             if (mesh == null)
                 return null;
 

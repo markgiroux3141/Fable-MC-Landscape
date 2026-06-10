@@ -1,0 +1,256 @@
+// GPU port of the per-node mesh build pipeline. Kernels mirror the Burst jobs
+// in Runtime/Meshing/TerrainJobs.cs and must stay algorithmically identical:
+//   CSFillDensity <- TerrainDensitySampleJob (same flattened index decode)
+//   CSSeamBlend   <- SeamBlendJob            (same odd/even averaging)
+//   CSMarch       <- MarchingCubesJob        (same tables, lerp, normals, winding)
+// Parity is enforced by GpuMeshBuilderTests and Tools > Fable Terrain > GPU Parity Check.
+
+#pragma kernel CSFillDensity
+#pragma kernel CSSeamBlend
+#pragma kernel CSMarch
+
+#include "FableDensity.hlsl"
+
+// ---- Per-node params (set by GpuNodeMeshScheduler) ----
+float3 _Origin;        // world position of sample (1,1,1); grid is padded by 1
+float _VoxelSize;
+float3 _VertexOffset;  // -nodeSize/2: recenters vertices on the node
+float _Iso;
+int _Resolution;       // voxels per axis (N)
+int _SamplesPerAxis;   // N + 3
+int _SeamMask;         // face bits 0:-X 1:+X 2:-Y 3:+Y 4:-Z 5:+Z
+uint _MaxVertices;     // capacity of _Vertices
+
+struct VertexPN
+{
+    float3 pos;
+    float3 nrm;
+};
+
+RWStructuredBuffer<float> _Density;     // (N+3)^3, same layout as the CPU grid
+RWStructuredBuffer<VertexPN> _Vertices;
+RWStructuredBuffer<uint> _Counter;      // [0] = vertices written, [1] = vertices wanted (overflow detect)
+StructuredBuffer<int> _TriTable;        // 256 rows * 16, -1 padded (MarchingCubesNativeTables layout)
+
+static const int TRI_TABLE_ROW_STRIDE = 16;
+
+// MarchingCubesTables.CornerOffsets
+static const int3 kCornerOffsets[8] =
+{
+    int3(0, 0, 0), int3(1, 0, 0), int3(1, 0, 1), int3(0, 0, 1),
+    int3(0, 1, 0), int3(1, 1, 0), int3(1, 1, 1), int3(0, 1, 1),
+};
+
+// MarchingCubesTables.EdgeCorners
+static const int2 kEdgeCorners[12] =
+{
+    int2(0, 1), int2(1, 2), int2(2, 3), int2(3, 0),
+    int2(4, 5), int2(5, 6), int2(6, 7), int2(7, 4),
+    int2(0, 4), int2(1, 5), int2(2, 6), int2(3, 7),
+};
+
+int DensityIndex(int x, int y, int z)
+{
+    return x + _SamplesPerAxis * (y + _SamplesPerAxis * z);
+}
+
+// ---------------------------------------------------------------------------
+// CSFillDensity — mirrors TerrainDensitySampleJob.Execute, including the 1D
+// index decode, so a raw density readback compares index-for-index with the CPU.
+// ---------------------------------------------------------------------------
+[numthreads(64, 1, 1)]
+void CSFillDensity(uint3 id : SV_DispatchThreadID)
+{
+    uint n = (uint)_SamplesPerAxis;
+    uint total = n * n * n;
+    uint index = id.x;
+    if (index >= total)
+        return;
+
+    uint x = index % n;
+    uint y = (index / n) % n;
+    uint z = index / (n * n);
+    float3 p = _Origin + float3((int)x - 1, (int)y - 1, (int)z - 1) * _VoxelSize;
+    _Density[index] = FableSampleDensity(p);
+}
+
+// ---------------------------------------------------------------------------
+// CSSeamBlend — mirrors SeamBlendJob. id.xy = (u,v) in 0.._Resolution,
+// id.z = face 0..5. One dispatch covers all six faces; order independence:
+// writes target odd in-plane samples, reads only even ones, and a sample shared
+// by two masked faces gets the identical averaged value from both.
+// ---------------------------------------------------------------------------
+int SeamMap(int axis, int a, int u, int v)
+{
+    int3 c;
+    if (axis == 0)      c = int3(a, u, v);
+    else if (axis == 1) c = int3(u, a, v);
+    else                c = int3(u, v, a);
+    return DensityIndex(c.x, c.y, c.z);
+}
+
+[numthreads(8, 8, 1)]
+void CSSeamBlend(uint3 id : SV_DispatchThreadID)
+{
+    int u = (int)id.x;
+    int v = (int)id.y;
+    int face = (int)id.z;
+    if (u > _Resolution || v > _Resolution || face >= 6)
+        return;
+    if ((_SeamMask & (1 << face)) == 0)
+        return;
+
+    bool oddU = (u & 1) == 1;
+    bool oddV = (v & 1) == 1;
+    if (!oddU && !oddV)
+        return; // coincides with a coarse sample, keep
+
+    int axis = face >> 1;
+    // Padded coordinate of the boundary face along its axis.
+    int a = (face & 1) == 1 ? _Resolution + 1 : 1;
+    int pu = u + 1;
+    int pv = v + 1;
+
+    float value;
+    if (oddU && oddV)
+        value = 0.25 * (_Density[SeamMap(axis, a, pu - 1, pv - 1)] + _Density[SeamMap(axis, a, pu + 1, pv - 1)] +
+                        _Density[SeamMap(axis, a, pu - 1, pv + 1)] + _Density[SeamMap(axis, a, pu + 1, pv + 1)]);
+    else if (oddU)
+        value = 0.5 * (_Density[SeamMap(axis, a, pu - 1, pv)] + _Density[SeamMap(axis, a, pu + 1, pv)]);
+    else
+        value = 0.5 * (_Density[SeamMap(axis, a, pu, pv - 1)] + _Density[SeamMap(axis, a, pu, pv + 1)]);
+
+    _Density[SeamMap(axis, a, pu, pv)] = value;
+}
+
+// ---------------------------------------------------------------------------
+// CSMarch — mirrors MarchingCubesJob: same `< iso` cube-index rule, same edge
+// lerp guards, central-difference -gradient normals, degenerate-triangle skip,
+// winding auto-oriented to the field gradient. One thread per cell. The winding
+// flip reorders the written vertices (a,c,b), so the CPU side only attaches a
+// sequential index buffer.
+// ---------------------------------------------------------------------------
+float GetDensity(int x, int y, int z)
+{
+    return _Density[DensityIndex(x, y, z)];
+}
+
+float3 CornerGradientNormal(int x, int y, int z)
+{
+    float gx = GetDensity(x + 1, y, z) - GetDensity(x - 1, y, z);
+    float gy = GetDensity(x, y + 1, z) - GetDensity(x, y - 1, z);
+    float gz = GetDensity(x, y, z + 1) - GetDensity(x, y, z - 1);
+    return -float3(gx, gy, gz);
+}
+
+float3 NormalizeSafe(float3 v)
+{
+    float lenSq = dot(v, v);
+    return lenSq > 1.17549435e-38 ? v * rsqrt(lenSq) : float3(0.0, 1.0, 0.0);
+}
+
+void ComputeEdgeVertex(int3 cell, int edge, float cornerDensity[8],
+                       inout float3 edgePos[12], inout float3 edgeNormal[12], inout int computedMask)
+{
+    int bit = 1 << edge;
+    if ((computedMask & bit) != 0)
+        return;
+    computedMask |= bit;
+
+    int2 ec = kEdgeCorners[edge];
+    int3 ca = kCornerOffsets[ec.x];
+    int3 cb = kCornerOffsets[ec.y];
+
+    float da = cornerDensity[ec.x];
+    float db = cornerDensity[ec.y];
+    float denom = db - da;
+    float t = abs(denom) > 1e-8 ? saturate((_Iso - da) / denom) : 0.5;
+
+    float3 pa = float3(cell + ca) * _VoxelSize;
+    float3 pb = float3(cell + cb) * _VoxelSize;
+    edgePos[edge] = lerp(pa, pb, t);
+
+    float3 na = CornerGradientNormal(cell.x + ca.x + 1, cell.y + ca.y + 1, cell.z + ca.z + 1);
+    float3 nb = CornerGradientNormal(cell.x + cb.x + 1, cell.y + cb.y + 1, cell.z + cb.z + 1);
+    edgeNormal[edge] = NormalizeSafe(lerp(na, nb, t));
+}
+
+[numthreads(4, 4, 4)]
+void CSMarch(uint3 id : SV_DispatchThreadID)
+{
+    int3 cell = (int3)id;
+    if (cell.x >= _Resolution || cell.y >= _Resolution || cell.z >= _Resolution)
+        return;
+
+    float cornerDensity[8];
+    int cubeIndex = 0;
+    for (int i = 0; i < 8; i++)
+    {
+        int3 c = kCornerOffsets[i];
+        cornerDensity[i] = GetDensity(cell.x + c.x + 1, cell.y + c.y + 1, cell.z + c.z + 1);
+        if (cornerDensity[i] < _Iso)
+            cubeIndex |= 1 << i;
+    }
+
+    int rowStart = cubeIndex * TRI_TABLE_ROW_STRIDE;
+    if (_TriTable[rowStart] < 0)
+        return;
+
+    float3 edgePos[12];
+    float3 edgeNormal[12];
+    int computedEdges = 0;
+
+    for (int t = 0; t < TRI_TABLE_ROW_STRIDE && _TriTable[rowStart + t] >= 0; t += 3)
+    {
+        int e0 = _TriTable[rowStart + t];
+        int e1 = _TriTable[rowStart + t + 1];
+        int e2 = _TriTable[rowStart + t + 2];
+
+        ComputeEdgeVertex(cell, e0, cornerDensity, edgePos, edgeNormal, computedEdges);
+        ComputeEdgeVertex(cell, e1, cornerDensity, edgePos, edgeNormal, computedEdges);
+        ComputeEdgeVertex(cell, e2, cornerDensity, edgePos, edgeNormal, computedEdges);
+
+        float3 a = edgePos[e0];
+        float3 b = edgePos[e1];
+        float3 c = edgePos[e2];
+
+        float3 geomNormal = cross(b - a, c - a);
+        if (dot(geomNormal, geomNormal) < 1e-14)
+            continue;
+
+        float3 fieldNormal = edgeNormal[e0] + edgeNormal[e1] + edgeNormal[e2];
+        bool flip = dot(geomNormal, fieldNormal) < 0.0;
+
+        // _Counter[1] counts wanted vertices even past capacity (overflow detect);
+        // _Counter[0] is the actual write reservation, backed out on overflow.
+        // All reservations are exactly 3 and fully backed out on failure, so the
+        // committed range [0, _Counter[0]) is always contiguous valid vertices.
+        uint wanted;
+        InterlockedAdd(_Counter[1], 3u, wanted);
+        uint baseVertex;
+        InterlockedAdd(_Counter[0], 3u, baseVertex);
+        if (baseVertex + 3u > _MaxVertices)
+        {
+            uint unused;
+            InterlockedAdd(_Counter[0], 0xFFFFFFFDu, unused); // -3, unsigned wrap
+            continue;
+        }
+
+        VertexPN v0, v1, v2;
+        v0.pos = a + _VertexOffset; v0.nrm = edgeNormal[e0];
+        v1.pos = b + _VertexOffset; v1.nrm = edgeNormal[e1];
+        v2.pos = c + _VertexOffset; v2.nrm = edgeNormal[e2];
+
+        _Vertices[baseVertex] = v0;
+        if (flip)
+        {
+            _Vertices[baseVertex + 1] = v2;
+            _Vertices[baseVertex + 2] = v1;
+        }
+        else
+        {
+            _Vertices[baseVertex + 1] = v1;
+            _Vertices[baseVertex + 2] = v2;
+        }
+    }
+}
